@@ -1,0 +1,54 @@
+# PS4 homebrew toolchain plus a headless emulator.
+FROM docker.io/library/debian:trixie-slim AS downloads
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip
+WORKDIR /dl
+
+# Without the tools for Windows and macOS and the installers, which are half of its size.
+ARG OPENORBIS_VERSION=0.5.4
+ARG OPENORBIS_SHA256=3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526
+RUN curl -fsSLo openorbis.tar.gz "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v${OPENORBIS_VERSION}/toolchain-llvm-18.tar.gz" \
+ && echo "${OPENORBIS_SHA256}  openorbis.tar.gz" | sha256sum -c - \
+ && mkdir /out \
+ && tar -xzf openorbis.tar.gz --exclude='*/bin/windows' --exclude='*/bin/macos' --exclude='*/PS4Toolchain/extra' \
+ && mv OpenOrbis/PS4Toolchain /out/openorbis \
+ && chmod -R a+rX /out/openorbis
+
+ARG SHADPS4_VERSION=0.22.5
+ARG SHADPS4_SHA256=8b3d3af2be5abbde0a7d4e9908cc2621864dab4045d0371dcadea950ae3a34be
+RUN curl -fsSLo shadps4.zip "https://github.com/shadps4-emu/shadPS4/releases/download/v.${SHADPS4_VERSION}/shadps4-linux-sdl-${SHADPS4_VERSION}.zip" \
+ && echo "${SHADPS4_SHA256}  shadps4.zip" | sha256sum -c - \
+ && unzip -q shadps4.zip \
+ && chmod +x Shadps4-sdl.AppImage \
+ && ./Shadps4-sdl.AppImage --appimage-extract >/dev/null \
+ && mv squashfs-root /out/shadps4 \
+ && chmod -R a+rX /out/shadps4
+
+# PkgTool.Core brings .NET Core 3.0, which needs OpenSSL 1.1 to build a package. Debian 11 was the
+# last to have it; the snapshot archive keeps the file for good.
+ARG LIBSSL_SHA256=aadf8b4b197335645b230c2839b4517aa444fd2e8f434e5438c48a18857988f7
+RUN curl -fsSLo /out/libssl1.1.deb "https://snapshot.debian.org/archive/debian/20260101T000000Z/pool/main/o/openssl/libssl1.1_1.1.1w-0+deb11u1_amd64.deb" \
+ && echo "${LIBSSL_SHA256}  /out/libssl1.1.deb" | sha256sum -c -
+
+FROM docker.io/library/debian:trixie-slim
+LABEL org.opencontainers.image.title="ps4-dev" \
+      org.opencontainers.image.source=https://github.com/NuclleaR/open-orbis-container \
+      org.opencontainers.image.description="PS4 homebrew toolchain (OpenOrbis, clang 18) with a headless shadPS4 emulator" \
+      org.opencontainers.image.licenses=MIT
+COPY --from=downloads /out/libssl1.1.deb /tmp/libssl1.1.deb
+# LLVM 18 is the version the toolchain's libraries are built with.
+# mesa-vulkan-drivers has lavapipe, the Vulkan driver that needs no GPU.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates clang-18 cmake git just lld-18 llvm-18 ninja-build pkg-config python3 \
+      fonts-dejavu-core imagemagick mesa-vulkan-drivers procps xauth xdotool xvfb \
+      /tmp/libssl1.1.deb \
+ && rm -rf /var/lib/apt/lists/* /tmp/libssl1.1.deb
+
+COPY --from=downloads /out/openorbis /opt/openorbis
+COPY --from=downloads /out/shadps4 /opt/shadps4
+COPY --chmod=755 ps4-shot ps4-sheet magick-pixel /usr/local/bin/
+
+# The invariant mode is for PkgTool.Core, which otherwise wants ICU.
+ENV OO_PS4_TOOLCHAIN=/opt/openorbis \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+    PATH=/opt/openorbis/bin/linux:/usr/lib/llvm-18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /work

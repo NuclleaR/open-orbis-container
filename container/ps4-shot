@@ -1,0 +1,201 @@
+#!/bin/bash
+# Run a PS4 app in shadPS4 on a virtual display and drive it step by step.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: ps4-shot <app.pkg|folder with eboot.bin> <step>...
+
+Steps run in order:
+  shot:FILE.png   save the screen as a 1920x1080 PNG
+  key:NAME        press CROSS CIRCLE SQUARE TRIANGLE L1 R1 L2 R2 L3 R3 OPTIONS TOUCHPAD,
+                  UP DOWN LEFT RIGHT (d-pad), LUP LDOWN LLEFT LRIGHT (left stick)
+                  or RUP RDOWN RLEFT RRIGHT (right stick)
+  tap:X,Y         touch the touchpad, X 0-1919, Y 0-940
+  wait:SECONDS    let the app run
+  burst:N:SECONDS:DIR
+                  N screenshots, SECONDS apart, as DIR/1.png ... DIR/N.png (numbers padded
+                  to the width of N, so they sort); ps4-sheet DIR sheet.png shows them all
+
+The app may exit by itself during the last step. If it exits earlier, or crashes, that is an error.
+
+BOOT_WAIT (default 3) is the number of seconds to wait after the app starts.
+PS4_DATA, a folder, is used as /data, so a test can put files there and read what the app
+wrote; without it /data is empty and thrown away.
+PS4_FS, a folder, has Sony's files for the emulator: sys_modules (such as libSceFreeTypeOl.sprx)
+and fonts (with font and font2 in it). It is only read.
+EOF
+    exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+app=$1
+shift
+
+# shadPS4's default keyboard bindings, as X key names.
+declare -A keys=(
+    [CROSS]=n [CIRCLE]=b [SQUARE]=v [TRIANGLE]=c [L1]=q [R1]=u [L2]=e [R2]=o [L3]=x [R3]=m
+    [OPTIONS]=Return [UP]=Up [DOWN]=Down [LEFT]=Left [RIGHT]=Right
+    [LUP]=w [LDOWN]=s [LLEFT]=a [LRIGHT]=d
+    [RUP]=i [RDOWN]=k [RLEFT]=j [RRIGHT]=l
+)
+
+for step in "$@"; do
+    case $step in
+        shot:?*|key:TOUCHPAD) ;;
+        key:*) [[ -n ${step#key:} && -n ${keys[${step#key:}]:-} ]] || { echo "ps4-shot: unknown key: $step" >&2; exit 2; } ;;
+        tap:*)
+            if ! [[ $step =~ ^tap:([0-9]{1,4}),([0-9]{1,3})$ ]] ||
+                (( 10#${BASH_REMATCH[1]} >= 1920 || 10#${BASH_REMATCH[2]} >= 941 )); then
+                echo "ps4-shot: bad tap: $step" >&2
+                exit 2
+            fi
+            ;;
+        wait:*) [[ $step =~ ^wait:[0-9]+(\.[0-9]+)?$ ]] || { echo "ps4-shot: bad wait: $step" >&2; exit 2; } ;;
+        burst:*)
+            if ! [[ $step =~ ^burst:([0-9]+):[0-9]+(\.[0-9]+)?:.+$ ]] || (( 10#${BASH_REMATCH[1]} == 0 )); then
+                echo "ps4-shot: bad burst: $step" >&2
+                exit 2
+            fi
+            ;;
+        *) echo "ps4-shot: unknown step: $step" >&2; usage ;;
+    esac
+done
+
+[[ -e $app ]] || { echo "ps4-shot: no such file: $app" >&2; exit 1; }
+data=''
+if [[ -n ${PS4_DATA:-} ]]; then
+    mkdir -p "$PS4_DATA"
+    data=$(cd "$PS4_DATA" && pwd)
+fi
+
+HOME=$(mktemp -d)
+export HOME LANG=C.UTF-8
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+log=$HOME/shadps4.log
+emulator='' xvfb=''
+cleanup() {
+    [[ -z $emulator ]] || kill -9 "$emulator" 2>/dev/null || true
+    [[ -z $xvfb ]] || kill "$xvfb" 2>/dev/null || true
+    rm -rf "$HOME"
+}
+trap cleanup EXIT
+
+# The emulator runs a folder. In a package param.sfo is not among the files, but an entry of its own.
+unpack() {
+    local entry
+    PkgTool.Core pkg_extract "$app" "$HOME/pkg" &&
+        entry=$(PkgTool.Core pkg_listentries "$app" | awk '$NF == "PARAM_SFO" { print $(NF - 1) }') &&
+        mkdir -p "$HOME/pkg/uroot/sce_sys" &&
+        PkgTool.Core pkg_extractentry "$app" "$entry" "$HOME/pkg/uroot/sce_sys/param.sfo"
+}
+if [[ -d $app ]]; then
+    game=$(cd "$app" && pwd)
+else
+    unpack >"$log" 2>&1 || { echo "ps4-shot: cannot unpack $app:" >&2; tail -20 "$log" >&2; exit 1; }
+    game=$HOME/pkg/uroot
+fi
+[[ -f $game/eboot.bin ]] || { echo "ps4-shot: no eboot.bin in $app" >&2; exit 1; }
+
+# The emulator's own folder. Without home/1000 it asks about old saves in a dialog and waits forever.
+user=$HOME/.local/share/shadPS4
+mkdir -p "$user"/home/1000/{savedata,trophy,inputs}
+cat >"$user/config.json" <<'EOF'
+{"GPU": {"window_width": 1920, "window_height": 1080, "internal_screen_width": 1920, "internal_screen_height": 1080}}
+EOF
+[[ -z $data ]] || ln -s "$data" "$user/data"
+# The files of PS4_FS are linked one by one into real folders, so what is added next to them is thrown away.
+if [[ -n ${PS4_FS:-} ]]; then
+    for part in sys_modules fonts; do
+        [[ ! -d $PS4_FS/$part ]] || cp -Rs "$(cd "$PS4_FS/$part" && pwd)" "$user/"
+    done
+fi
+
+# The display is exactly the size of the PS4's screen and of the emulator's window,
+# so nothing needs cropping.
+exec 3<>"$HOME/display"
+Xvfb -displayfd 3 -screen 0 1920x1080x24 -nolisten tcp >/dev/null 2>&1 &
+xvfb=$!
+for _ in {1..100}; do [[ -s $HOME/display ]] && break; sleep 0.1; done
+[[ -s $HOME/display ]] || { echo "ps4-shot: Xvfb did not start" >&2; exit 1; }
+DISPLAY=:$(head -1 "$HOME/display")
+export DISPLAY SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy
+
+# Only the CPU renderer, so every machine gives the same picture.
+icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+export VK_DRIVER_FILES=${icds[0]} VK_ICD_FILENAMES=${icds[0]}
+
+/opt/shadps4/AppRun "$game/eboot.bin" >"$log" 2>&1 &
+emulator=$!
+
+running() { kill -0 "$emulator" 2>/dev/null; }
+
+# To the emulator an app that exits with a code, even 0, is a failed assertion like any crash.
+exit_code() { sed -n 's/^Exiting with status code \([0-9-]*\).*/\1/p' "$log" | head -1; }
+crashed() { [[ -z $(exit_code) ]] && grep -qE '<Critical>.*(Unreachable code|Assertion Failed)' "$log"; }
+
+died() {
+    echo "ps4-shot: $1:" >&2
+    tail -40 "$log" | sed 's/\x1b\[[0-9;]*m//g' >&2
+    exit 1
+}
+
+check() {
+    ! crashed || died "the app crashed $1"
+    [[ $(exit_code) =~ ^0?$ ]] || died "the app exited with code $(exit_code) $1"
+}
+
+# The app's own thread writes to the log as soon as the app runs.
+for _ in {1..600}; do
+    grep -q '(Game:Main)' "$log" && break
+    running || died "the app did not start, the emulator exited"
+    sleep 0.1
+done
+grep -q '(Game:Main)' "$log" || died "the app did not start within 60 s"
+window=$(xdotool search --onlyvisible --name '^shadPS4 ' | head -1)
+xdotool windowfocus "$window"
+# From here on the mouse is a finger on the touchpad, and its right button presses the touchpad.
+xdotool key Delete
+sleep "${BOOT_WAIT:-3}"
+
+# Seconds a press lasts. A full-screen app gets 10 to 25 frames per second here, and it has to see
+# the press in at least one of them.
+hold=0.25
+
+# touch_pad <x> <y> <mouse button>...: the whole window is the touchpad. The emulator makes 941 rows
+# of the window's 1080 and rounds down, so this rounds up.
+touch_pad() {
+    local x=$1 y=$2 button
+    shift 2
+    xdotool mousemove "$x" $(((y * 1080 + 940) / 941))
+    for button in "$@"; do xdotool mousedown "$button" sleep $hold; done
+    for button in "$@"; do xdotool mouseup "$button"; done
+}
+
+for step in "$@"; do
+    check "before $step"
+    running || died "the app exited before $step"
+    value=${step#*:}
+    case $step in
+        shot:*) import -window root "$value" ;;
+        key:TOUCHPAD) touch_pad 960 470 1 3; sleep 0.5 ;;
+        key:*)
+            xdotool keydown "${keys[$value]}" sleep $hold keyup "${keys[$value]}"
+            sleep 0.5
+            ;;
+        tap:*) touch_pad $((10#${value%,*})) $((10#${value#*,})) 1; sleep 0.5 ;;
+        wait:*) sleep "$value" ;;
+        burst:*)
+            count=${value%%:*} rest=${value#*:}
+            every=${rest%%:*} dir=${rest#*:}
+            mkdir -p "$dir"
+            for ((i = 1; i <= 10#$count; i++)); do
+                import -window root "$dir/$(printf '%0*d' "${#count}" "$i").png"
+                if (( i < 10#$count )); then sleep "$every"; fi
+            done
+            ;;
+    esac
+done
+
+check "during the last step"
+running || wait "$emulator" || [[ $(exit_code) == 0 ]] || died "the emulator failed"
